@@ -1,381 +1,180 @@
 import * as jose from 'jose';
 
-// Types for Minecraft authentication
-interface GameProfile {
-  id: string;
-  name: string;
-  properties: Array<{
-    name: string;
-    value: string;
-    signature?: string;
-  }>;
+interface Env {
+  DB: D1Database;
+  PRIVATE_KEY: string; // RSA Private Key for skin signing
+  PUBLIC_KEY: string;  // RSA Public Key for metadata
 }
 
-interface SessionRequest {
-  accessToken: string;
-  selectedProfile: {
-    id: string;
-    name: string;
-  };
-  serverId: string;
-}
-
-// In-memory user database (replace with KV in production)
-const users: Record<string, { password: string; profile: GameProfile }> = {
-  'testuser': {
-    password: 'testpass123',
-    profile: {
-      id: '00000000000000000000000000000001',
-      name: 'testuser',
-      properties: [
-        {
-          name: 'textures',
-          value: 'eyJ0aW1lc3RhbXAiOjE2MzM2MzAwMDAwMDAsInByb2ZpbGVJZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZmlsZU5hbWUiOiJ0ZXN0dXNlciIsInRleHR1cmVzIjp7IlNLSU4iOnsidXJsIjoiaHR0cHM6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvZjg0ZTcwNDcxNTk4YjZmZGZiMzUyMzY4ZjlkNWMyYWY4MzM2MjE1NWJkMjg0NzU0Nzk2ZjQ5YTA4MzQ5YTZhYSJ9fX0=',
-          signature: ''
-        }
-      ]
-    }
-  }
-};
-
-// Session storage (replace with KV in production)
-const sessions: Record<string, { userId: string; profile: GameProfile; expiresAt: number }> = {};
-
-// Generate a JWT token
-async function generateToken(userId: string, expiresIn: number = 3600): Promise<string> {
-  const secret = new TextEncoder().encode('your-secret-key-change-in-production');
-  const alg = 'HS256';
-  
-  const jwt = await new jose.SignJWT({
-    sub: userId,
-    iat: Math.floor(Date.now() / 1000),
-    exp: Math.floor(Date.now() / 1000) + expiresIn
-  })
-    .setProtectedHeader({ alg })
-    .sign(secret);
-  
-  return jwt;
-}
-
-// Verify JWT token
-async function verifyToken(token: string): Promise<any> {
-  const secret = new TextEncoder().encode('your-secret-key-change-in-production');
-  try {
-    const verified = await jose.jwtVerify(token, secret);
-    return verified.payload;
-  } catch (e) {
-    return null;
-  }
-}
-
-// Simple router function
-function routeRequest(method: string, path: string): string {
-  // POST endpoints
-  if (method === 'POST') {
-    if (path === '/auth/login') return 'POST_AUTH_LOGIN';
-    if (path === '/session/minecraft/join') return 'POST_SESSION_JOIN';
-  }
-  
-  // GET endpoints
-  if (method === 'GET') {
-    if (path === '/session/minecraft/hasJoined') return 'GET_SESSION_HAS_JOINED';
-    if (path.startsWith('/profiles/minecraft/')) return 'GET_PROFILE';
-    if (path === '/publickeys') return 'GET_PUBLICKEYS';
-    if (path === '/health') return 'GET_HEALTH';
-    if (path.startsWith('/user/profiles/') && path.endsWith('/names')) return 'GET_USER_NAMES';
-  }
-  
-  return 'NOT_FOUND';
-}
-
-// Authentication endpoint - login
-async function handleAuthLogin(req: Request): Promise<Response> {
-  try {
-    let body;
-    try {
-      body = await req.json();
-    } catch (e) {
-      console.error('Failed to parse JSON:', e);
-      return new Response(JSON.stringify({
-        error: 'InvalidJsonException',
-        errorMessage: 'Invalid JSON in request body'
-      }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    const username = body.username;
-    const password = body.password;
-
-    if (!username || !password) {
-      return new Response(JSON.stringify({
-        error: 'InvalidArgumentException',
-        errorMessage: 'username and password are required'
-      }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    const user = users[username];
-    if (!user || user.password !== password) {
-      return new Response(JSON.stringify({
-        error: 'ForbiddenOperationException',
-        errorMessage: 'Invalid credentials'
-      }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    const accessToken = await generateToken(username);
-    const clientToken = crypto.randomUUID();
-
-    return new Response(JSON.stringify({
-      accessToken,
-      clientToken,
-      selectedProfile: {
-        id: user.profile.id,
-        name: user.profile.name
-      },
-      user: {
-        id: user.profile.id,
-        properties: [
-          {
-            name: 'preferredLanguage',
-            value: 'en'
-          }
-        ]
-      }
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  } catch (error) {
-    console.error('Auth login error:', error);
-    return new Response(JSON.stringify({
-      error: 'InternalServerError',
-      errorMessage: 'An error occurred during authentication'
-    }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  }
-}
-
-// Session endpoint - join server
-async function handleSessionJoin(req: Request): Promise<Response> {
-  try {
-    const body = await req.json() as SessionRequest;
-    const { accessToken, selectedProfile, serverId } = body;
-
-    // Verify access token
-    const payload = await verifyToken(accessToken);
-    if (!payload || payload.sub !== selectedProfile.name) {
-      return new Response(JSON.stringify({
-        error: 'ForbiddenOperationException',
-        errorMessage: 'Invalid token'
-      }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    // Create session
-    sessions[serverId] = {
-      userId: selectedProfile.name,
-      profile: selectedProfile,
-      expiresAt: Date.now() + 3600000 // 1 hour
-    };
-
-    return new Response('', {
-      status: 204,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  } catch (error) {
-    return new Response(JSON.stringify({
-      error: 'InternalServerError',
-      errorMessage: 'An error occurred'
-    }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  }
-}
-
-// Session endpoint - check session validity
-async function handleSessionHasJoined(req: Request): Promise<Response> {
-  try {
-    const url = new URL(req.url);
-    const username = url.searchParams.get('username');
-    const serverId = url.searchParams.get('serverId');
-
-    if (!username || !serverId) {
-      return new Response(JSON.stringify({
-        error: 'InvalidArgumentException',
-        errorMessage: 'username and serverId are required'
-      }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    const session = sessions[serverId];
-    if (!session || session.userId !== username || session.expiresAt < Date.now()) {
-      return new Response(JSON.stringify({
-        error: 'ForbiddenOperationException',
-        errorMessage: 'Session not found or expired'
-      }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    // Return user profile
-    const user = users[username];
-    if (!user) {
-      return new Response(JSON.stringify({
-        error: 'ResourceNotFoundException',
-        errorMessage: 'User not found'
-      }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    return new Response(JSON.stringify({
-      id: user.profile.id,
-      name: user.profile.name,
-      properties: user.profile.properties
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  } catch (error) {
-    return new Response(JSON.stringify({
-      error: 'InternalServerError',
-      errorMessage: 'An error occurred'
-    }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  }
-}
-
-// Get profile endpoint
-async function handleGetProfile(req: Request): Promise<Response> {
-  try {
-    const username = req.url.split('/').pop()?.split('?')[0] || '';
-    const user = users[username];
-
-    if (!user) {
-      return new Response(JSON.stringify({
-        error: 'ResourceNotFoundException',
-        errorMessage: `User not found: ${username}`
-      }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    return new Response(JSON.stringify({
-      id: user.profile.id,
-      name: user.profile.name,
-      properties: user.profile.properties
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  } catch (error) {
-    return new Response(JSON.stringify({
-      error: 'InternalServerError',
-      errorMessage: 'An error occurred'
-    }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  }
-}
-
-// Public keys endpoint
-async function handlePublicKeys(): Promise<Response> {
-  return new Response(JSON.stringify({
-    profileserver: 'test-public-key',
-    api: 'test-public-key'
-  }), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' }
-  });
-}
-
-// Health check
-async function handleHealth(): Promise<Response> {
-  return new Response(JSON.stringify({
-    status: 'ok',
-    timestamp: new Date().toISOString()
-  }), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' }
-  });
-}
-
-// Get user names endpoint
-async function handleGetUserNames(): Promise<Response> {
-  return new Response(JSON.stringify([]), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' }
-  });
-}
-
-// 404 handler
-async function handle404(): Promise<Response> {
-  return new Response(JSON.stringify({
-    error: 'NotFound',
-    errorMessage: 'Endpoint not found'
-  }), {
-    status: 404,
-    headers: { 'Content-Type': 'application/json' }
-  });
-}
-
-// Main fetch handler
 export default {
-  async fetch(req: Request): Promise<Response> {
+  async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
-    const method = req.method;
     const path = url.pathname;
-    
-    const route = routeRequest(method, path);
-    
-    try {
-      switch (route) {
-        case 'POST_AUTH_LOGIN':
-          return await handleAuthLogin(req);
-        case 'POST_SESSION_JOIN':
-          return await handleSessionJoin(req);
-        case 'GET_SESSION_HAS_JOINED':
-          return await handleSessionHasJoined(req);
-        case 'GET_PROFILE':
-          return await handleGetProfile(req);
-        case 'GET_PUBLICKEYS':
-          return await handlePublicKeys();
-        case 'GET_HEALTH':
-          return await handleHealth();
-        case 'GET_USER_NAMES':
-          return await handleGetUserNames();
-        default:
-          return await handle404();
-      }
-    } catch (error) {
-      console.error('Error handling request:', error);
-      return new Response(JSON.stringify({
-        error: 'InternalServerError',
-        errorMessage: 'An unexpected error occurred'
-      }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json' }
+    const method = req.method;
+
+    // --- 1. Metadata / Discovery (For authlib-injector) ---
+    if (method === 'GET' && (path === '/' || path === '/yggdrasil')) {
+      return Response.json({
+        meta: {
+          serverName: "MyCustomAuth",
+          implementationName: "Cloudflare-Yggdrasil",
+          version: "1.0.0"
+        },
+        skinDomains: [url.hostname],
+        signaturePublickey: env.PUBLIC_KEY
       });
     }
+
+    // --- 2. Custom Launcher API (Register/Login) ---
+    if (method === 'POST' && path === '/api/register') return handleRegister(req, env);
+    if (method === 'POST' && path === '/api/login') return handleLauncherLogin(req, env);
+
+    // --- 3. Yggdrasil Authentication (The Game) ---
+    if (method === 'POST' && path.includes('/authenticate')) return handleYggAuthenticate(req, env);
+    if (method === 'POST' && path.includes('/refresh')) return handleYggRefresh(req, env);
+    if (method === 'POST' && path.includes('/join')) return handleYggJoin(req, env);
+    
+    // --- 4. Session Validation (The Minecraft Server) ---
+    if (method === 'GET' && path.includes('/hasJoined')) return handleYggHasJoined(req, env);
+    if (method === 'GET' && path.startsWith('/session/minecraft/profile/')) return handleYggProfile(req, env);
+
+    return new Response("Not Found", { status: 404 });
   }
 };
+
+/**
+ * UTILS: Password Hashing & Security
+ */
+async function hashPassword(password: string) {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(password);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function signData(data: string, privateKeyPem: string) {
+  // Logic to sign texture data with RSA-SHA1 (required by MC)
+  // For simplicity in this snippet, we return empty. Use 'jose' or 'crypto.subtle' to implement RSA signing.
+  return ""; 
+}
+
+/**
+ * HANDLERS: Custom Launcher API
+ */
+async function handleRegister(req: Request, env: Env) {
+  const { username, password } = await req.json() as any;
+  const userId = crypto.randomUUID();
+  const profileId = crypto.randomUUID().replace(/-/g, ''); // Minecraft UUIDs are hex
+  const passHash = await hashPassword(password);
+
+  try {
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)").bind(userId, username, passHash),
+      env.DB.prepare("INSERT INTO profiles (id, user_id, name) VALUES (?, ?, ?)").bind(profileId, userId, username)
+    ]);
+    return Response.json({ success: true });
+  } catch (e) {
+    return Response.json({ error: "User exists" }, { status: 400 });
+  }
+}
+
+async function handleLauncherLogin(req: Request, env: Env) {
+  const { username, password } = await req.json() as any;
+  const passHash = await hashPassword(password);
+
+  const user: any = await env.DB.prepare("SELECT * FROM users WHERE username = ? AND password_hash = ?").bind(username, passHash).first();
+  if (!user) return Response.json({ error: "Invalid credentials" }, { status: 403 });
+
+  const profile: any = await env.DB.prepare("SELECT id FROM profiles WHERE user_id = ?").bind(user.id).first();
+  const accessToken = crypto.randomUUID().replace(/-/g, '');
+
+  await env.DB.prepare("INSERT INTO sessions (access_token, user_id, profile_id, expires_at) VALUES (?, ?, ?, ?)")
+    .bind(accessToken, user.id, profile.id, Date.now() + 86400000).run();
+
+  return Response.json({ accessToken, profile });
+}
+
+/**
+ * HANDLERS: Yggdrasil Implementation
+ */
+async function handleYggAuthenticate(req: Request, env: Env) {
+  const body = await req.json() as any;
+  // Minecraft sends 'username' and 'password'
+  const passHash = await hashPassword(body.password);
+  
+  const user: any = await env.DB.prepare("SELECT * FROM users WHERE username = ? AND password_hash = ?")
+    .bind(body.username, passHash).first();
+
+  if (!user) return Response.json({ error: "ForbiddenOperationException", errorMessage: "Invalid credentials" }, { status: 403 });
+
+  const profile: any = await env.DB.prepare("SELECT id, name FROM profiles WHERE user_id = ?").bind(user.id).first();
+  const accessToken = crypto.randomUUID().replace(/-/g, '');
+
+  await env.DB.prepare("INSERT INTO sessions (access_token, user_id, profile_id, expires_at) VALUES (?, ?, ?, ?)")
+    .bind(accessToken, user.id, profile.id, Date.now() + 86400000).run();
+
+  return Response.json({
+    accessToken,
+    clientToken: body.clientToken || crypto.randomUUID(),
+    selectedProfile: { id: profile.id, name: profile.name },
+    availableProfiles: [{ id: profile.id, name: profile.name }]
+  });
+}
+
+async function handleYggJoin(req: Request, env: Env) {
+  const { accessToken, selectedProfile, serverId } = await req.json() as any;
+  
+  // Update session with serverId to complete the handshake
+  const result = await env.DB.prepare("UPDATE sessions SET server_id = ? WHERE access_token = ? AND profile_id = ?")
+    .bind(serverId, accessToken, selectedProfile).run();
+
+  if (result.meta.changes === 0) return new Response(null, { status: 401 });
+  return new Response(null, { status: 204 });
+}
+
+async function handleYggHasJoined(req: Request, env: Env) {
+  const { searchParams } = new URL(req.url);
+  const username = searchParams.get('username');
+  const serverId = searchParams.get('serverId');
+
+  const session: any = await env.DB.prepare(`
+    SELECT p.id, p.name, p.skin_url 
+    FROM sessions s 
+    JOIN profiles p ON s.profile_id = p.id 
+    WHERE p.name = ? AND s.server_id = ?
+  `).bind(username, serverId).first();
+
+  if (!session) return new Response(null, { status: 204 }); // MC protocol: Empty response if not found
+
+  // Build the texture property
+  const textureData = JSON.stringify({
+    timestamp: Date.now(),
+    profileId: session.id,
+    profileName: session.name,
+    textures: { SKIN: { url: session.skin_url || "http://assets.mojang.com/skin/steve.png" } }
+  });
+  const textureBase64 = btoa(textureData);
+
+  return Response.json({
+    id: session.id,
+    name: session.name,
+    properties: [{
+      name: "textures",
+      value: textureBase64,
+      signature: await signData(textureBase64, env.PRIVATE_KEY)
+    }]
+  });
+}
+
+async function handleYggProfile(req: Request, env: Env) {
+  const uuid = req.url.split('/').pop()?.split('?')[0];
+  const profile: any = await env.DB.prepare("SELECT * FROM profiles WHERE id = ?").bind(uuid).first();
+
+  if (!profile) return new Response(null, { status: 204 });
+
+  return Response.json({
+    id: profile.id,
+    name: profile.name,
+    properties: [] // Add textures here similar to handleYggHasJoined
+  });
+}
