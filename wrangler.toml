@@ -1,0 +1,19 @@
+name = "minecraft-auth-worker"
+main = "src/index.ts"
+compatibility_date = "2024-01-01"
+
+# Define KV namespace bindings for persistent storage
+[[kv_namespaces]]
+binding = "AUTH_CACHE"
+id = "your-kv-namespace-id"
+
+# Define environment variables
+[env.production]
+routes = [
+  { pattern = "auth.example.com/*", zone_name = "example.com" }
+]
+
+[env.development]
+routes = [
+  { pattern = "localhost:8787/*" }
+]
